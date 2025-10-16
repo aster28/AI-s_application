@@ -1,0 +1,159 @@
+import pandas as pd
+import numpy as np
+import random
+import string
+import os
+import itertools
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import f1_score
+from difflib import SequenceMatcher
+import face_recognition
+import hashlib, hmac, base64
+from PIL import Image
+
+# --------------------------
+# 1️⃣ Helper functions
+# --------------------------
+def generate_uid(secret_key: bytes, canonical_fields: list[str], length=16):
+    fingerprint = "||".join(canonical_fields)
+    digest = hmac.new(secret_key, fingerprint.encode(), hashlib.sha256).digest()
+    b32 = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return b32[:length]
+
+def text_similarity(a, b):
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+def face_similarity(img1_path, img2_path):
+    try:
+        img1 = face_recognition.load_image_file(img1_path)
+        img2 = face_recognition.load_image_file(img2_path)
+        enc1 = face_recognition.face_encodings(img1)
+        enc2 = face_recognition.face_encodings(img2)
+        if not enc1 or not enc2:
+            return 0
+        # cosine-like similarity
+        dist = np.linalg.norm(enc1[0] - enc2[0])
+        return max(0, 1 - dist)
+    except Exception:
+        return 0
+
+# --------------------------
+# 2️⃣ Synthetic dataset
+# --------------------------
+def random_name():
+    first_names = ["John","Jane","Alex","Emily","Chris","Sara","Michael","Laura","David","Anna",
+                   "Robert","Olivia","Daniel","Sophia","James","Emma","Andrew","Grace","Ryan","Isabella"]
+    last_names = ["Smith","Johnson","Williams","Brown","Jones","Garcia","Miller","Davis","Martinez","Lopez",
+                  "Wilson","Anderson","Taylor","Thomas","Hernandez","Moore","Martin","Jackson","Thompson","White"]
+    return random.choice(first_names), random.choice(last_names)
+
+def random_university():
+    return random.choice(["Stanford University","Harvard University","MIT","UC Berkeley",
+                          "UCLA","Oxford University","Cambridge University","Yale University","Princeton University","Columbia University"])
+
+def random_timeperiod():
+    years = ["2021","2022","2023","2024","2025"]
+    semesters = ["Spring","Fall","Winter","Summer"]
+    return random.choice(semesters) + " " + random.choice(years)
+
+def random_email(first,last):
+    domains = ["@gmail.com","@yahoo.com","@outlook.com","@edu.org"]
+    return (first.lower() + "." + last.lower() + random.choice(domains))
+
+def random_imagepath():
+    return "images/img_" + "".join(random.choices(string.digits, k=3)) + ".jpg"
+
+def generate_dataset(n=500, dup_ratio=0.15):
+    records = []
+    for i in range(n):
+        fn, ln = random_name()
+        uni = random_university()
+        email = random_email(fn, ln)
+        timep = random_timeperiod()
+        img = random_imagepath()
+        records.append([i+1, fn, ln, uni, email, timep, img, 0])
+
+    df = pd.DataFrame(records, columns=["ApplicationID","FirstName","LastName","University","Email","TimePeriod","ImagePath","IsDuplicate"])
+    n_dup = int(n * dup_ratio)
+    dup_rows = df.sample(n_dup, random_state=42)
+    for _, row in dup_rows.iterrows():
+        dup_row = row.copy()
+        dup_row["ApplicationID"] = len(df) + 1
+        dup_row["IsDuplicate"] = 1
+        if random.random() < 0.5:
+            dup_row["FirstName"] = dup_row["FirstName"][:-1] + random.choice(string.ascii_lowercase)
+        if random.random() < 0.3:
+            dup_row["University"] = dup_row["University"].replace("University","Univ")
+        df = pd.concat([df, pd.DataFrame([dup_row])], ignore_index=True)
+    return df
+
+os.makedirs("dataset", exist_ok=True)
+df = generate_dataset()
+df.to_csv("dataset/sample_applicants.csv", index=False)
+
+train_df, val_df = train_test_split(df, test_size=0.3, random_state=42)
+train_df.to_csv("dataset/train_applicants.csv", index=False)
+val_df.to_csv("dataset/val_applicants.csv", index=False)
+print("✅ Dataset generated with duplicates and split.")
+
+# --------------------------
+# 3️⃣ Pairwise similarity computation
+# --------------------------
+def build_similarity_pairs(df, use_face=True):
+    pairs = []
+    for i, r1 in df.iterrows():
+        for j, r2 in df.iterrows():
+            if i >= j:
+                continue
+            name_sim = (text_similarity(r1["FirstName"], r2["FirstName"]) + text_similarity(r1["LastName"], r2["LastName"])) / 2
+            univ_sim = text_similarity(r1["University"], r2["University"])
+            time_sim = text_similarity(r1["TimePeriod"], r2["TimePeriod"])
+            face_sim = face_similarity(r1["ImagePath"], r2["ImagePath"]) if use_face else 0
+            total_sim = (name_sim*0.4 + univ_sim*0.2 + time_sim*0.1 + face_sim*0.3)
+            label = 1 if (r1["IsDuplicate"] == 1 and r2["IsDuplicate"] == 1) else 0
+            pairs.append({"name_sim":name_sim, "univ_sim":univ_sim, "time_sim":time_sim,
+                          "face_sim":face_sim, "total_sim":total_sim, "label":label})
+    return pd.DataFrame(pairs)
+
+print("⏳ Building training pairs...")
+train_pairs = build_similarity_pairs(train_df, use_face=True)
+print("✅ Training pairs built.")
+
+# --------------------------
+# 4️⃣ Hyperparameter tuning
+# --------------------------
+best_f1, best_thresh = 0, 0
+for thresh in np.linspace(0.5, 0.95, 10):
+    preds = (train_pairs["total_sim"] >= thresh).astype(int)
+    score = f1_score(train_pairs["label"], preds)
+    if score > best_f1:
+        best_f1, best_thresh = score, thresh
+
+print(f"🏆 Best threshold found: {best_thresh:.2f} | F1 = {best_f1:.3f}")
+
+# --------------------------
+# 5️⃣ Validation evaluation
+# --------------------------
+val_pairs = build_similarity_pairs(val_df, use_face=True)
+val_preds = (val_pairs["total_sim"] >= best_thresh).astype(int)
+val_f1 = f1_score(val_pairs["label"], val_preds)
+print(f"✅ Validation F1 score (with model): {val_f1:.3f}")
+
+# --------------------------
+# 6️⃣ UID assignment
+# --------------------------
+secret_key = b"super_secret_key"
+df["UID"] = None
+for i, row in df.iterrows():
+    if pd.notna(df.at[i,"UID"]):
+        continue
+    uid = generate_uid(secret_key, [row["FirstName"], row["LastName"], row["University"]])
+    df.at[i,"UID"] = uid
+    # assign same UID to duplicates
+    for j in range(i+1, len(df)):
+        if val_f1 > 0.8:  # strong model
+            if text_similarity(df.at[i,"FirstName"], df.at[j,"FirstName"]) > 0.9 and \
+               text_similarity(df.at[i,"LastName"], df.at[j,"LastName"]) > 0.9:
+                df.at[j,"UID"] = uid
+df.to_csv("dataset/applicants_with_UIDs.csv", index=False)
+print("🔐 Unique IDs assigned and saved to dataset/applicants_with_UIDs.csv")
